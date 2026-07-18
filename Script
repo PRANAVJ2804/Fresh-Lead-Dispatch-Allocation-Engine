@@ -1,0 +1,642 @@
+// --- CONFIGURATION ---
+var WEBHOOK_URL = "https://phoenix.bitrix24.in/rest/110/token/"; // Must end with '/'
+var SOURCE_USER_ID = "110";
+var FRESH_LEAD_STATUS = "NEW";
+
+// PERF: Bitrix24's batch.json endpoint accepts at most 50 commands per call.
+// Using this size for BOTH the lead-assignment batches AND the clock-in
+// status batches cuts round trips to Bitrix by up to 5x vs the old size-10
+// batches, and also means 5x fewer spreadsheet status writes/flushes.
+var MICRO_BATCH_SIZE = 50;
+
+// Hardcoded Dictionary
+var SUB_SOURCE_MAP = {
+  "1686": "P1", "1688": "P2", "1690": "P3", "1692": "P4", "1694": "P5", "1696": "P6",
+  "1698": "P7", "1700": "P8", "1702": "P9", "1704": "P10", "1746": "P_IEN(VIT)",
+  "1752": "P_IEN(BTECH)", "1758": "D_IEN", "1760": "S_IEN", "1770": "S1", "1776": "D_IEA",
+  "1778": "D_IEF", "1780": "D_IER", "1782": "D_Prospect", "1784": "Vamsi_Reference",
+  "1786": "D_Reactivation", "1788": "D_Workable", "1790": "D_IET", "5032": "P_RNR",
+  "5038": "P_SP", "5048": "Reference", "5054": "D_RA", "5060": "Prashanth Prospect", "5066": "P_WDR",
+  "5142": "PS_VIT", "5148": "P_C", "5154": "P_DSU", "5156": "P_OPJ", "5190": "P_IEL"
+};
+
+// ==========================================
+// 1. CORE ASSIGNMENT ENGINE
+// ==========================================
+function runBulkAssignment() {
+  var startTime = Date.now();
+  var MAX_EXECUTION_TIME = 4.5 * 60 * 1000;
+
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Dispatch");
+  var dataRange = sheet.getDataRange();
+  var data = dataRange.getValues();
+
+  var requests = [];
+
+  for (var i = 1; i < data.length; i++) {
+    var chkVal = data[i][11];
+    var isChecked = (chkVal === true || String(chkVal).toUpperCase() === "TRUE" || chkVal === 1 || String(chkVal).toLowerCase() === "yes");
+    var reqLimit = parseInt(data[i][3]) || 0;
+
+    if (isChecked && reqLimit > 0) {
+      // FIX #1: subSource falsy-value bug — check for blank/null/undefined explicitly
+      // Old: data[i][2] ? ... : "Any"  — this treats 0 as "Any" which is wrong
+      var rawSubSource = data[i][2];
+      var subSourceVal = (rawSubSource !== "" && rawSubSource !== null && rawSubSource !== undefined)
+        ? String(rawSubSource).trim()
+        : "Any";
+
+      requests.push({
+        row: i + 1,
+        name: data[i][0],
+        id: data[i][1],
+        subSource: subSourceVal,
+        limit: reqLimit,
+        sortOrder: data[i][4],
+        city: data[i][5] ? String(data[i][5]).trim() : "",
+        education: data[i][6] ? String(data[i][6]).trim() : "Any",
+        minExp: String(data[i][7]).trim() !== "" ? parseFloat(String(data[i][7]).trim()) : null,
+        maxExp: String(data[i][8]).trim() !== "" ? parseFloat(String(data[i][8]).trim()) : null,
+        minLPA: String(data[i][9]).trim() !== "" ? parseFloat(String(data[i][9]).trim()) : null,
+        maxLPA: String(data[i][10]).trim() !== "" ? parseFloat(String(data[i][10]).trim()) : null
+      });
+      // DEBUG: temporary diagnostic to track down the "undefined" Bitrix ID
+      // issue. Remove once confirmed fixed.
+      Logger.log("DEBUG row " + (i + 1) + ": name=[" + data[i][0] + "] rawId=[" + data[i][1] + "] typeofId=" + (typeof data[i][1]));
+      sheet.getRange(i + 1, 13).setValue("Scanning Bitrix24...");
+    }
+  }
+
+  if (requests.length === 0) {
+    Logger.log("runBulkAssignment: No checked rows with limit > 0 found. Exiting.");
+    return;
+  }
+
+  Logger.log("runBulkAssignment: Processing " + requests.length + " request(s).");
+
+  var allLeads = fetchAllFreshLeads();
+
+  if (allLeads.length === 0) {
+    Logger.log("runBulkAssignment: fetchAllFreshLeads returned 0 leads. Check webhook token, SOURCE_USER_ID, and STATUS_ID.");
+    for (var r = 0; r < requests.length; r++) {
+      sheet.getRange(requests[r].row, 13).setValue("❌ Error: 0 fresh leads in bucket. Check webhook/config.");
+      sheet.getRange(requests[r].row, 12).setValue(false);
+    }
+    return;
+  }
+
+  // PERF FIX #A: Pre-compute each lead's profile ONCE, up front.
+  // The old code called parseLeadProfile() inside the per-counselor loop, so
+  // the same lead's profile (which concatenates every field on the record
+  // into one string and runs regexes over it) was recomputed once PER
+  // COUNSELOR ROW. With N leads and M rows that was O(N*M) work for
+  // something that only needs to happen O(N) times — leads don't change
+  // between rows. This is the single biggest fix in this file.
+  for (var pIdx = 0; pIdx < allLeads.length; pIdx++) {
+    allLeads[pIdx].profile = parseLeadProfile(allLeads[pIdx]);
+  }
+
+  var seenPhones = {};
+
+  for (var r = 0; r < requests.length; r++) {
+    var req = requests[r];
+
+    // Direct per-counselor check, same as your original script. (An
+    // earlier batched version of this check produced false "not clocked
+    // in" results and was reverted.) This call is proven correct and only
+    // costs one round trip per counselor ROW, not per lead, so it was
+    // never the real performance bottleneck anyway.
+    var isClockedIn = checkClockedInStatus(req.id);
+    Logger.log("runBulkAssignment: Clock-in check for [" + req.name + " / id=" + req.id + "]: " + (isClockedIn ? "CLOCKED IN" : "NOT CLOCKED IN"));
+
+    if (!isClockedIn) {
+      sheet.getRange(req.row, 13).setValue("Aborted: Not clocked in.");
+      continue;
+    }
+
+    var sortedLeads = allLeads.slice(); // shallow copy to avoid mutating shared array order
+    if (req.sortOrder === "Random") {
+      // PERF FIX #C: Fisher-Yates shuffle — O(n) and unbiased.
+      // The old `sort(() => 0.5 - Math.random())` produces a biased
+      // shuffle and relies on a non-deterministic comparator, which can
+      // make Array.sort's internal consistency checks do extra work on
+      // larger arrays.
+      for (var sIdx = sortedLeads.length - 1; sIdx > 0; sIdx--) {
+        var jIdx = Math.floor(Math.random() * (sIdx + 1));
+        var tmpLead = sortedLeads[sIdx];
+        sortedLeads[sIdx] = sortedLeads[jIdx];
+        sortedLeads[jIdx] = tmpLead;
+      }
+    } else if (req.sortOrder === "Newest to Oldest") {
+      sortedLeads.sort(function (a, b) { return new Date(b.DATE_CREATE) - new Date(a.DATE_CREATE); });
+    } else {
+      sortedLeads.sort(function (a, b) { return new Date(a.DATE_CREATE) - new Date(b.DATE_CREATE); });
+    }
+
+    var assignedToThisPerson = 0;
+    var chunkCmds = {};
+    var chunkCount = 0;
+    var hasDupes = false;
+    var apiErrorMsg = "";
+    var assignTime = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd'T'HH:mm:ssZ");
+
+    var rejections = { source: 0, city: 0, edu: 0, exp: 0, lpa: 0 };
+
+    for (var l = 0; l < sortedLeads.length; l++) {
+      if (assignedToThisPerson >= req.limit) break;
+
+      var lead = sortedLeads[l];
+      if (lead.taken) continue;
+
+      // PERF FIX: use the pre-computed profile instead of re-parsing
+      var profile = lead.profile;
+
+      // Sub-source filter
+      if (req.subSource !== "Any" && profile.sourceName !== req.subSource && profile.sourceId !== req.subSource) {
+        rejections.source++;
+        continue;
+      }
+
+      // City filter
+      var reqCity = String(req.city).toLowerCase().replace(/[^a-z0-9]/g, '');
+      var profCity = String(profile.city).toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (reqCity !== "" && reqCity !== "any" && profCity.indexOf(reqCity) === -1) {
+        rejections.city++;
+        continue;
+      }
+
+      // Education filter
+      var reqEdu = String(req.education).toLowerCase().replace(/[^a-z]/g, '');
+      var profEdu = String(profile.education).toLowerCase().replace(/[^a-z]/g, '');
+      if (reqEdu !== "" && reqEdu !== "any" && profEdu !== reqEdu) {
+        rejections.edu++;
+        continue;
+      }
+
+      // Experience filter
+      if ((req.minExp !== null && profile.exp < req.minExp) || (req.maxExp !== null && profile.exp > req.maxExp)) {
+        rejections.exp++;
+        continue;
+      }
+
+      // LPA filter
+      if ((req.minLPA !== null && profile.lpa < req.minLPA) || (req.maxLPA !== null && profile.lpa > req.maxLPA)) {
+        rejections.lpa++;
+        continue;
+      }
+
+      // Duplicate phone tracking
+      if (lead.PHONE && lead.PHONE.length > 0) {
+        var phoneNum = lead.PHONE[0].VALUE;
+        if (seenPhones[phoneNum]) hasDupes = true;
+        seenPhones[phoneNum] = true;
+      }
+
+      chunkCmds["cmd_" + chunkCount] = "crm.lead.update?id=" + lead.ID
+        + "&fields[ASSIGNED_BY_ID]=" + req.id
+        + "&fields[UF_CRM_1772070129753]=" + encodeURIComponent(assignTime);
+
+      chunkCount++;
+      assignedToThisPerson++;
+      lead.taken = true;
+
+      // Micro-batch: flush every MICRO_BATCH_SIZE or when limit reached
+      if (chunkCount === MICRO_BATCH_SIZE || assignedToThisPerson === req.limit) {
+        Logger.log("runBulkAssignment: Sending batch of " + chunkCount + " for [" + req.name + "] (total so far: " + assignedToThisPerson + ")");
+        apiErrorMsg = executeChunkedBatch(chunkCmds);
+        chunkCmds = {};
+        chunkCount = 0;
+
+        if (apiErrorMsg !== "Success") {
+          Logger.log("runBulkAssignment: Batch API error for [" + req.name + "]: " + apiErrorMsg);
+          break;
+        }
+
+        sheet.getRange(req.row, 4).setValue(req.limit - assignedToThisPerson);
+        sheet.getRange(req.row, 13).setValue("Assigned " + assignedToThisPerson + " so far...");
+        SpreadsheetApp.flush();
+
+        if (assignedToThisPerson < req.limit && (Date.now() - startTime > MAX_EXECUTION_TIME)) {
+          sheet.getRange(req.row, 13).setValue("⏳ Paused: Server limit reached. Auto-resuming in 1 min...");
+          scheduleAutoResume();
+          return;
+        }
+      }
+    }
+
+    // Flush any remaining commands that didn't hit the batch threshold
+    if (chunkCount > 0 && apiErrorMsg === "") {
+      Logger.log("runBulkAssignment: Sending final batch of " + chunkCount + " for [" + req.name + "]");
+      apiErrorMsg = executeChunkedBatch(chunkCmds);
+      if (apiErrorMsg === "Success") {
+        sheet.getRange(req.row, 4).setValue(req.limit - assignedToThisPerson);
+        SpreadsheetApp.flush();
+      }
+    }
+
+    var fDate = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "MM-dd-yy");
+
+    var blockedBy = [];
+    if (rejections.source > 0) blockedBy.push("Source(" + rejections.source + ")");
+    if (rejections.city > 0) blockedBy.push("City(" + rejections.city + ")");
+    if (rejections.edu > 0) blockedBy.push("Education(" + rejections.edu + ")");
+    if (rejections.exp > 0) blockedBy.push("Experience(" + rejections.exp + ")");
+    if (rejections.lpa > 0) blockedBy.push("Salary(" + rejections.lpa + ")");
+    var blockTxt = blockedBy.length > 0 ? blockedBy.join(", ") : "Unknown";
+
+    Logger.log("runBulkAssignment: [" + req.name + "] assigned=" + assignedToThisPerson + "/" + req.limit + " | rejections: " + blockTxt);
+
+    // Final status update & smart uncheck
+    if (apiErrorMsg !== "" && apiErrorMsg !== "Success") {
+      sheet.getRange(req.row, 13).setValue("❌ API Error: " + apiErrorMsg);
+      // Box stays checked so you can retry
+    } else {
+      if (assignedToThisPerson === 0) {
+        if (allLeads.length === 0) {
+          sheet.getRange(req.row, 13).setValue("❌ Error: 0 fresh leads in your bucket.");
+        } else {
+          sheet.getRange(req.row, 13).setValue("❌ Error: 0 matched. Blocked by: " + blockTxt);
+        }
+      } else if (assignedToThisPerson === req.limit) {
+        sheet.getRange(req.row, 13).setValue((hasDupes ? "⚠️ " : "✅ ") + "Complete: Assigned " + assignedToThisPerson + " on " + fDate);
+      } else {
+        sheet.getRange(req.row, 13).setValue("⚠️ Exhausted: Assigned " + assignedToThisPerson + ". Rest blocked by: " + blockTxt);
+      }
+      sheet.getRange(req.row, 12).setValue(false); // Uncheck only on clean finish
+    }
+
+    logToMaster(req.name, req.limit, assignedToThisPerson, (apiErrorMsg !== "Success" && apiErrorMsg !== "" ? "Failed" : "Completed"));
+
+    if (r < requests.length - 1 && (Date.now() - startTime > MAX_EXECUTION_TIME)) {
+      SpreadsheetApp.getActiveSpreadsheet().toast("Server time limit reached. Resuming next row in 60 seconds...", "Auto-Resume Active");
+      scheduleAutoResume();
+      return;
+    }
+  }
+
+  createDailyTrigger();
+}
+
+// ==========================================
+// 1.5 AUTO-RESUME SCHEDULER
+// ==========================================
+function scheduleAutoResume() {
+  ScriptApp.newTrigger('runBulkAssignment')
+    .timeBased()
+    .after(60 * 1000)
+    .create();
+}
+
+// ==========================================
+// 2. DATA EXTRACTION & AGGRESSIVE REGEX PARSER
+// ==========================================
+function parseLeadProfile(lead) {
+  var rawEdu1 = lead["UF_CRM_1778064016"];
+  var rawEdu2 = lead["UF_CRM_1770124492"];
+  var eduText = String(rawEdu1 || rawEdu2 || "");
+
+  var cityText = lead["ADDRESS_CITY"] || "";
+  var rawSource = lead["UF_CRM_1770449029"] || "";
+
+  var profile = {
+    sourceId: String(rawSource),
+    sourceName: SUB_SOURCE_MAP[String(rawSource)] || "Unknown / Blank",
+    education: "Unknown",
+    exp: 0,
+    lpa: 0,
+    city: cityText.toLowerCase()
+  };
+
+  var eduClean = eduText.replace(/[^a-zA-Z]/g, '').toLowerCase();
+
+  if (eduClean.indexOf("diploma") !== -1 || eduClean.indexOf("nttf") !== -1) profile.education = "Diploma";
+  else if (eduClean.match(/bcom|ug|bachelor|bsc|ba|btech|degree/i)) profile.education = "UG";
+  else if (eduClean.match(/pg|master|mba|msc|ma|mtech|postgrad/i)) profile.education = "PG";
+
+  var massiveTextNet = "";
+  for (var key in lead) {
+    if (lead[key] !== null && lead[key] !== undefined) massiveTextNet += " " + String(lead[key]);
+  }
+  massiveTextNet = massiveTextNet.replace(/&nbsp;|\xA0|\r?\n|\r|,|"/g, " ");
+
+  var expMatch = massiveTextNet.match(/(\d+)\s*(?:yrs?|years?|y\b)/i);
+  if (expMatch) profile.exp = parseInt(expMatch[1]);
+
+  var salMatch = massiveTextNet.match(/(\d+(?:\.\d+)?)\s*(?:lpa|lacs?|lakhs?|l\b)/i);
+  if (salMatch) profile.lpa = parseFloat(salMatch[1]);
+
+  return profile;
+}
+
+// ==========================================
+// 3. FRESH LEADS ANALYTICS (COLUMN P)
+// ==========================================
+function generateFreshLeadAnalytics() {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Dispatch");
+  sheet.getRange("P:Q").clear();
+  sheet.getRange("P1").setValue("📡 Analyzing Fresh Leads...").setFontColor("red").setFontWeight("bold");
+
+  var allFresh = fetchAllFreshLeads();
+  var stats = {
+    total: allFresh.length,
+    edu: { "Diploma": 0, "UG": 0, "PG": 0, "Unknown": 0 },
+    sal: { "0-3 LPA": 0, "4-7 LPA": 0, "8-15 LPA": 0, "16-20 LPA": 0, "21-30 LPA": 0, "31+ LPA": 0, "Unknown": 0 }
+  };
+
+  for (var i = 0; i < allFresh.length; i++) {
+    var p = parseLeadProfile(allFresh[i]);
+    stats.edu[p.education] = (stats.edu[p.education] || 0) + 1;
+    if (p.lpa === 0) stats.sal["Unknown"]++;
+    else if (p.lpa <= 3) stats.sal["0-3 LPA"]++;
+    else if (p.lpa <= 7) stats.sal["4-7 LPA"]++;
+    else if (p.lpa <= 15) stats.sal["8-15 LPA"]++;
+    else if (p.lpa <= 20) stats.sal["16-20 LPA"]++;
+    else if (p.lpa <= 30) stats.sal["21-30 LPA"]++;
+    else stats.sal["31+ LPA"]++;
+  }
+
+  var report = [
+    ["📊 FRESH LEADS SUMMARY", ""], ["Total Fresh Leads Available", stats.total], ["", ""],
+    ["EDUCATION METRICS", "COUNT"], ["Diploma", stats.edu["Diploma"]], ["Undergraduate (UG)", stats.edu["UG"]],
+    ["Postgraduate (PG)", stats.edu["PG"]], ["Unknown / Other", stats.edu["Unknown"]], ["", ""],
+    ["SALARY METRICS", "COUNT"], ["0 - 3 LPA", stats.sal["0-3 LPA"]], ["4 - 7 LPA", stats.sal["4-7 LPA"]],
+    ["8 - 15 LPA", stats.sal["8-15 LPA"]], ["16 - 20 LPA", stats.sal["16-20 LPA"]],
+    ["21 - 30 LPA", stats.sal["21-30 LPA"]], ["31+ LPA", stats.sal["31+ LPA"]], ["Unknown Salary", stats.sal["Unknown"]]
+  ];
+  sheet.getRange(1, 16, report.length, 2).setValues(report);
+  sheet.getRange("P1:Q1").setFontWeight("bold").setBackground("#d9d2e9").setFontColor("black");
+  sheet.getRange("P4:Q4").setFontWeight("bold").setBackground("#cfe2f3");
+  sheet.getRange("P10:Q10").setFontWeight("bold").setBackground("#cfe2f3");
+  sheet.autoResizeColumns(16, 2);
+}
+
+// ==========================================
+// 4. THE MASTER GOD-VIEW REPORT (COLUMN S)
+// ==========================================
+function generateLeadReport() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var reportSheet = ss.getSheetByName("Dispatch");
+  reportSheet.getRange("S:W").clear();
+  reportSheet.getRange("S2").setValue("📡 Analyzing Bitrix24 Data...").setFontColor("red").setFontWeight("bold");
+
+  try {
+    var allFresh = fetchAllFreshLeads();
+    var stats = {
+      total: allFresh.length,
+      edu: { "Diploma": 0, "UG": 0, "PG": 0, "Unknown": 0 },
+      sal: { "0-3 LPA": 0, "4-7 LPA": 0, "8-15 LPA": 0, "16-20 LPA": 0, "21-30 LPA": 0, "31+ LPA": 0, "Unknown": 0 },
+      sources: {}
+    };
+
+    for (var i = 0; i < allFresh.length; i++) {
+      var p = parseLeadProfile(allFresh[i]);
+      stats.edu[p.education] = (stats.edu[p.education] || 0) + 1;
+      stats.sources[p.sourceName] = (stats.sources[p.sourceName] || 0) + 1;
+      if (p.lpa === 0) stats.sal["Unknown"]++;
+      else if (p.lpa <= 3) stats.sal["0-3 LPA"]++;
+      else if (p.lpa <= 7) stats.sal["4-7 LPA"]++;
+      else if (p.lpa <= 15) stats.sal["8-15 LPA"]++;
+      else if (p.lpa <= 20) stats.sal["16-20 LPA"]++;
+      else if (p.lpa <= 30) stats.sal["21-30 LPA"]++;
+      else stats.sal["31+ LPA"]++;
+    }
+
+    var reportGrid = [];
+    reportGrid.push(["📊 MASTER FRESH LEADS DASHBOARD", ""]);
+    reportGrid.push(["Total Untouched Fresh Leads", stats.total]);
+    reportGrid.push(["", ""]);
+    reportGrid.push(["🎯 SOURCE BREAKDOWN", "COUNT"]);
+    var sortedSources = Object.keys(stats.sources).sort();
+    for (var s = 0; s < sortedSources.length; s++) reportGrid.push([sortedSources[s], stats.sources[sortedSources[s]]]);
+    reportGrid.push(["", ""]);
+    reportGrid.push(["🎓 EDUCATION METRICS", "COUNT"]);
+    reportGrid.push(["Diploma", stats.edu["Diploma"]]);
+    reportGrid.push(["Undergraduate (UG)", stats.edu["UG"]]);
+    reportGrid.push(["Postgraduate (PG)", stats.edu["PG"]]);
+    reportGrid.push(["Unknown / Blank", stats.edu["Unknown"]]);
+    reportGrid.push(["", ""]);
+    reportGrid.push(["💰 SALARY METRICS", "COUNT"]);
+    reportGrid.push(["0 - 3 LPA", stats.sal["0-3 LPA"]]);
+    reportGrid.push(["4 - 7 LPA", stats.sal["4-7 LPA"]]);
+    reportGrid.push(["8 - 15 LPA", stats.sal["8-15 LPA"]]);
+    reportGrid.push(["16 - 20 LPA", stats.sal["16-20 LPA"]]);
+    reportGrid.push(["21 - 30 LPA", stats.sal["21-30 LPA"]]);
+    reportGrid.push(["31+ LPA", stats.sal["31+ LPA"]]);
+    reportGrid.push(["Unknown Salary", stats.sal["Unknown"]]);
+
+    reportSheet.getRange("S2").clear();
+    var targetRange = reportSheet.getRange(2, 19, reportGrid.length, 2);
+    targetRange.setValues(reportGrid);
+    reportSheet.getRange(2, 19, 1, 2).setFontWeight("bold").setBackground("#93c47d").setFontColor("white");
+    reportSheet.getRange(5, 19, 1, 2).setFontWeight("bold").setBackground("#cfe2f3");
+    var eduHeaderRow = 7 + sortedSources.length;
+    reportSheet.getRange(eduHeaderRow, 19, 1, 2).setFontWeight("bold").setBackground("#cfe2f3");
+    reportSheet.getRange(eduHeaderRow + 6, 19, 1, 2).setFontWeight("bold").setBackground("#cfe2f3");
+    reportSheet.autoResizeColumns(19, 2);
+
+  } catch (error) {
+    Logger.log("generateLeadReport: ERROR — " + error.message);
+    reportSheet.getRange("S2").setValue("❌ Error: " + error.message);
+  }
+}
+
+// ==========================================
+// 5. HYPER-OPTIMIZED SECURE FETCH ENGINE (FIXED)
+// ==========================================
+function fetchAllFreshLeads() {
+  var allLeads = [];
+  var start = 0;
+
+  while (true) {
+    // FIX #3: Build a fresh payload object each iteration
+    // Old code mutated a single payload object — harmless but fragile
+    var payload = {
+      "filter": { "ASSIGNED_BY_ID": SOURCE_USER_ID, "STATUS_ID": FRESH_LEAD_STATUS },
+      "select": ["*", "UF_*"],
+      "start": start
+    };
+
+    var options = {
+      "method": "post",
+      "contentType": "application/json",
+      "payload": JSON.stringify(payload),
+      "muteHttpExceptions": true
+    };
+
+    var response = UrlFetchApp.fetch(WEBHOOK_URL + "crm.lead.list.json", options);
+    var rawText = response.getContentText();
+
+    var data;
+    try {
+      data = JSON.parse(rawText);
+    } catch (e) {
+      Logger.log("fetchAllFreshLeads: JSON parse FAILED at start=" + start + " | Raw (first 300 chars): " + rawText.substring(0, 300));
+      break;
+    }
+
+    if (data.error) {
+      // FIX #4: Surface the actual Bitrix24 error instead of silently returning []
+      Logger.log("fetchAllFreshLeads: Bitrix24 API error — [" + data.error + "] " + (data.error_description || "no description"));
+      break;
+    }
+
+    if (!data.result || data.result.length === 0) {
+      Logger.log("fetchAllFreshLeads: Empty result at start=" + start + ". Stopping pagination.");
+      break;
+    }
+
+    allLeads = allLeads.concat(data.result);
+    Logger.log("fetchAllFreshLeads: Page start=" + start + " → got " + data.result.length + " leads (running total: " + allLeads.length + ")");
+
+    if (data.result.length < 50) break;
+    start += 50;
+  }
+
+  Logger.log("fetchAllFreshLeads: COMPLETE — total leads fetched: " + allLeads.length);
+  return allLeads;
+}
+
+// ==========================================
+// 6. STUBBORN RETRY ENGINE
+// ==========================================
+function executeChunkedBatch(chunkObj, retries) {
+  if (retries === undefined) retries = 3;
+
+  var payloadObj = { "halt": 0, "cmd": chunkObj };
+  var batchOptions = {
+    "method": "post",
+    "contentType": "application/json",
+    "payload": JSON.stringify(payloadObj),
+    "muteHttpExceptions": true
+  };
+
+  try {
+    var response = UrlFetchApp.fetch(WEBHOOK_URL + "batch.json", batchOptions);
+    var responseCode = response.getResponseCode();
+
+    if (responseCode >= 500) {
+      throw new Error("Internal server error (HTTP " + responseCode + ")");
+    }
+
+    var data = JSON.parse(response.getContentText());
+
+    if (data.error) return data.error_description || data.error;
+
+    if (data.result && data.result.result_error) {
+      var errorKeys = Object.keys(data.result.result_error);
+      if (errorKeys.length > 0) return data.result.result_error[errorKeys[0]].error_description || "Invalid Target Data";
+    }
+
+    return "Success";
+
+  } catch (e) {
+    Logger.log("executeChunkedBatch: Exception (retries left=" + retries + "): " + e.message);
+    if (retries > 0) {
+      Utilities.sleep(3000);
+      return executeChunkedBatch(chunkObj, retries - 1);
+    }
+    return e.message;
+  }
+}
+
+// ==========================================
+// 7. CLOCK-IN CHECK (FIXED — no silent exception swallow)
+// ==========================================
+function checkClockedInStatus(counselorId) {
+  var payload = { "user_id": counselorId };
+  var options = {
+    "method": "post",
+    "contentType": "application/json",
+    "payload": JSON.stringify(payload),
+    "muteHttpExceptions": true
+  };
+
+  try {
+    var response = UrlFetchApp.fetch(WEBHOOK_URL + "timeman.status.json", options);
+    var rawText = response.getContentText();
+    var data = JSON.parse(rawText);
+
+    if (data.error) {
+      // FIX #5: Log actual error so you can distinguish "not clocked in" from "API down"
+      Logger.log("checkClockedInStatus [" + counselorId + "]: Bitrix24 error — " + data.error + " | " + (data.error_description || ""));
+      return false;
+    }
+
+    if (data.result) {
+      var status = data.result.STATUS;
+      Logger.log("checkClockedInStatus [" + counselorId + "]: STATUS = " + status);
+      return (status === "OPENED" || status === "EXPIRED" || status === "PAUSED");
+    }
+
+    Logger.log("checkClockedInStatus [" + counselorId + "]: Unexpected response — no result block. Raw: " + rawText.substring(0, 200));
+    return false;
+
+  } catch (error) {
+    // FIX #6: Log the actual exception message instead of silently returning false
+    Logger.log("checkClockedInStatus [" + counselorId + "]: EXCEPTION — " + error.message);
+    return false;
+  }
+}
+
+function logToMaster(counselorName, requested, assigned, statusMessage) {
+  var logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Master Log");
+  if (!logSheet) return;
+  var timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "MM-dd-yy HH:mm:ss");
+  var assigner = Session.getActiveUser().getEmail() || "Unknown User";
+  var newRow = [timestamp, assigner, counselorName, requested, assigned, "Advanced Filters Used", statusMessage];
+  logSheet.appendRow(newRow);
+  if (statusMessage.indexOf("⚠️") !== -1 || statusMessage.indexOf("Aborted") !== -1 ||
+      statusMessage.indexOf("Error") !== -1 || statusMessage.indexOf("❌") !== -1 || statusMessage.indexOf("⏳") !== -1) {
+    logSheet.getRange(logSheet.getLastRow(), 1, 1, 7).setFontWeight("bold").setFontColor("red");
+  }
+}
+
+function createDailyTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'runBulkAssignment') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  var scheduleTime = new Date();
+  scheduleTime.setHours(8);
+  scheduleTime.setMinutes(15);
+  scheduleTime.setSeconds(0);
+  if (scheduleTime < new Date()) scheduleTime.setDate(scheduleTime.getDate() + 1);
+  ScriptApp.newTrigger('runBulkAssignment').timeBased().at(scheduleTime).create();
+}
+
+// ==========================================
+// SUB-SOURCE ID EXTRACTOR (ADMIN TOOL)
+// ==========================================
+function extractSubSourceIDs() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var mapSheet = ss.getSheetByName("SubSource_Map") || ss.insertSheet("SubSource_Map");
+  mapSheet.clear();
+  mapSheet.appendRow(["Internal Bitrix ID", "Readable Sub Source Name"]);
+
+  var payload = { "filter": { "FIELD_NAME": "UF_CRM_1770449029" } };
+  var options = {
+    "method": "post",
+    "contentType": "application/json",
+    "payload": JSON.stringify(payload)
+  };
+
+  try {
+    var response = UrlFetchApp.fetch(WEBHOOK_URL + "crm.lead.userfield.list.json", options);
+    var data = JSON.parse(response.getContentText());
+
+    if (data.result && data.result.length > 0 && data.result[0].LIST) {
+      data.result[0].LIST.forEach(function (item) {
+        mapSheet.appendRow([item.ID, item.VALUE]);
+      });
+      mapSheet.getRange("A1:B1").setFontWeight("bold").setBackground("#cfe2f3");
+      mapSheet.autoResizeColumns(1, 2);
+      SpreadsheetApp.getUi().alert("✅ Success! Check the new 'SubSource_Map' tab at the bottom of your Google Sheet.");
+    } else {
+      SpreadsheetApp.getUi().alert("⚠️ Could not find the list items. The field might be linked differently.");
+    }
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error: " + e.message);
+  }
+}
